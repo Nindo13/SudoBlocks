@@ -1,0 +1,915 @@
+import React, { useState, useRef, useEffect } from "react";
+import {
+  View,
+  Text,
+  TouchableOpacity,
+  StyleSheet,
+  Modal,
+  Pressable,
+  ScrollView,
+  Linking,
+  Dimensions,
+  PanResponder,
+  Animated,
+} from "react-native";
+import HenvisningsSDK from "./Henvisnings-SDK/HenvisningsSDK";
+
+const themes = {
+  Ocean: {
+    name: "Ocean",
+    background: "#cce7f6",
+    board: "#e3f1fa",
+    text: "#125077",
+    cell: "#daf0fc",
+    cellHighlight: "#b5e5ff",
+    border: "#2277bb",
+    buttonColor: "#69b8ef",
+    buttonText: "#fff",
+    banner: "#1976d2",
+    miniBorder: "#7ec3ee",
+  },
+  Forrest: {
+    name: "Forrest",
+    background: "#e1f3e1",
+    board: "#d2ecd2",
+    text: "#32531b",
+    cell: "#c0e2c0",
+    cellHighlight: "#b2e7a5",
+    border: "#507239",
+    buttonColor: "#78b785",
+    buttonText: "#fff",
+    banner: "#4a7935",
+    miniBorder: "#abebad",
+  },
+  Sunset: {
+    name: "Sunset",
+    background: "#ffe7cf",
+    board: "#ffe2be",
+    text: "#bb4a14",
+    cell: "#ffecd1",
+    cellHighlight: "#ffe5b4",
+    border: "#ff944d",
+    buttonColor: "#ff944d",
+    buttonText: "#fff",
+    banner: "#fa6500",
+    miniBorder: "#ffe6b3",
+  },
+  Light: {
+    name: "Light",
+    background: "#f8f8f8",
+    board: "#fff",
+    text: "#222",
+    cell: "#fafafa",
+    cellHighlight: "#e0e0e0",
+    border: "#bbb",
+    buttonColor: "#ddd",
+    buttonText: "#333",
+    banner: "#aaa",
+    miniBorder: "#e2e2e2",
+  },
+};
+const blockColors = ["#1e90ff", "#e24336", "#009e49", "#ffd500"];
+const ringColors = ["#1976d2", "#bb2828", "#1d6b3a", "#beac07"];
+
+const GRID_SIZE = 9;
+const PIECES_PER_TURN = 3;
+const SHAPES = [
+  [[0, 0]],
+  [[0, 0], [1, 0]],
+  [[0, 0], [0, 1]],
+  [[0, 0], [1, 0], [0, 1]],
+  [[0, 0], [0, 1], [1, 0], [1, 1]],
+  [[0, 0], [0, 1], [0, 2]],
+  [[0, 0], [1, 0], [2, 0]],
+  [[0, 0], [0, 1], [0, 2], [0, 3]],
+  [[0, 0], [1, 0], [2, 0], [3, 0]],
+  [[0, 0], [0, 1], [1, 1]],
+  [[1, 0], [0, 1], [1, 1]],
+  [[0, 0], [1, 0], [1, 1]],
+  [[0, 0], [0, 1], [1, 0]],
+  [[0, 0], [0, 1], [0, 2], [1, 1]],
+  [[0, 1], [1, 0], [1, 1], [1, 2]],
+];
+
+function randomShapeSet() {
+  return Array(PIECES_PER_TURN)
+    .fill(0)
+    .map(() => {
+      const colorIdx = Math.floor(Math.random() * blockColors.length);
+      return {
+        shape: SHAPES[Math.floor(Math.random() * SHAPES.length)],
+        color: blockColors[colorIdx],
+        ring: ringColors[colorIdx],
+        key: Math.random().toString(36).slice(2),
+      };
+    });
+}
+
+const { width } = Dimensions.get("window");
+const boardSize = Math.min(width * 0.92, 350);
+const cellSize = boardSize / GRID_SIZE;
+
+export default function App() {
+  const [themeName, setThemeName] = useState("Ocean");
+  const theme = themes[themeName];
+  const [showThemePopup, setShowThemePopup] = useState(false);
+  const [showRewardPopup, setShowRewardPopup] = useState(false);
+  const [showSdkPopup, setShowSdkPopup] = useState(false);
+  const [showPrivacyPopup, setShowPrivacyPopup] = useState(false);
+
+  const emptyBoard = () =>
+    Array(GRID_SIZE)
+      .fill(0)
+      .map(() => Array(GRID_SIZE).fill(null));
+  const [board, setBoard] = useState(emptyBoard());
+  const [score, setScore] = useState(0);
+  const [highscore, setHighscore] = useState(0);
+  const [pieces, setPieces] = useState(randomShapeSet());
+  const [gameOver, setGameOver] = useState(false);
+
+  // --- Drag state
+  const [dragging, setDragging] = useState(null); // {pieceIdx, ...}
+  const ghostAnim = useRef(new Animated.ValueXY()).current;
+  const [ghostDims, setGhostDims] = useState({ w: 0, h: 0 });
+  const [hoverCell, setHoverCell] = useState(null);
+
+  const boardRef = useRef();
+  const [boardLayout, setBoardLayout] = useState(null);
+
+  useEffect(() => {
+    if (score > highscore) setHighscore(score);
+  }, [score]);
+
+  useEffect(() => {
+    setTimeout(() => {
+      boardRef.current?.measure((fx, fy, w, h, px, py) => {
+        setBoardLayout({ x: px, y: py, w, h });
+      });
+    }, 600);
+  }, [themeName]);
+
+  function canPlaceShape(shape, r0, c0, grid = board) {
+    for (const [dr, dc] of shape) {
+      const r = r0 + dr,
+        c = c0 + dc;
+      if (r < 0 || r >= GRID_SIZE || c < 0 || c >= GRID_SIZE) return false;
+      if (grid[r][c]) return false;
+    }
+    return true;
+  }
+
+  function allCellsForPiece(shape) {
+    const maxR = Math.max(...shape.map(([r]) => r));
+    const maxC = Math.max(...shape.map(([, c]) => c));
+    const cells = [];
+    for (let r = 0; r <= GRID_SIZE - maxR - 1; ++r)
+      for (let c = 0; c <= GRID_SIZE - maxC - 1; ++c) cells.push([r, c]);
+    return cells;
+  }
+
+  function anyValidMoves(shapes, grid = board) {
+    return shapes.some(
+      (piece) =>
+        piece &&
+        allCellsForPiece(piece.shape).some(([r, c]) =>
+          canPlaceShape(piece.shape, r, c, grid)
+        )
+    );
+  }
+
+  function handleDrop(pieceIdx, x, y) {
+    if (!boardLayout) {
+      setDragging(null);
+      setHoverCell(null);
+      return;
+    }
+    // x/y = absolut touch/finger position
+    const relX = x - boardLayout.x;
+    const relY = y - boardLayout.y;
+    // juster så ghostens midte peger på touch
+    const { w, h } = ghostDims;
+    const offsetX = w / 2;
+    const offsetY = h / 2;
+    const adjX = relX - offsetX + cellSize / 2;
+    const adjY = relY - offsetY + cellSize / 2;
+    const cellR = Math.floor(adjY / cellSize);
+    const cellC = Math.floor(adjX / cellSize);
+
+    const piece = pieces[pieceIdx];
+    if (
+      cellR >= 0 &&
+      cellR < GRID_SIZE &&
+      cellC >= 0 &&
+      cellC < GRID_SIZE &&
+      canPlaceShape(piece.shape, cellR, cellC)
+    ) {
+      const newBoard = board.map((row) => [...row]);
+      for (const [dr, dc] of piece.shape)
+        newBoard[cellR + dr][cellC + dc] = {
+          color: piece.color,
+          ring: piece.ring,
+        };
+      let gained = piece.shape.length;
+      let cleared = { rows: [], cols: [], boxes: [] };
+      for (let r = 0; r < GRID_SIZE; ++r)
+        if (newBoard[r].every((cell) => !!cell)) cleared.rows.push(r);
+      for (let c = 0; c < GRID_SIZE; ++c)
+        if (newBoard.every((row) => !!row[c])) cleared.cols.push(c);
+      for (let br = 0; br < GRID_SIZE; br += 3)
+        for (let bc = 0; bc < GRID_SIZE; bc += 3)
+          if (
+            [0, 1, 2].every((dy) =>
+              [0, 1, 2].every((dx) => newBoard[br + dy][bc + dx])
+            )
+          )
+            cleared.boxes.push([br, bc]);
+      cleared.rows.forEach((r) => newBoard[r].fill(null));
+      cleared.cols.forEach((c) => newBoard.forEach((row) => (row[c] = null)));
+      cleared.boxes.forEach(([br, bc]) =>
+        [0, 1, 2].forEach((dy) =>
+          [0, 1, 2].forEach((dx) => (newBoard[br + dy][bc + dx] = null))
+        )
+      );
+      gained +=
+        cleared.rows.length +
+        cleared.cols.length +
+        cleared.boxes.length * 9;
+      setScore((s) => s + gained);
+      setBoard(newBoard);
+      const nextPieces = pieces.slice();
+      nextPieces[pieceIdx] = null;
+      if (nextPieces.every((x) => !x)) {
+        const newSet = randomShapeSet();
+        setTimeout(() => setPieces(newSet), 180);
+      } else setPieces(nextPieces);
+      setDragging(null);
+      setHoverCell(null);
+      const validPieces = nextPieces.filter(Boolean);
+      if (
+        !anyValidMoves(
+          validPieces.length ? validPieces : randomShapeSet(),
+          newBoard
+        )
+      ) {
+        setGameOver(true);
+        setTimeout(() => setShowSdkPopup(true), 500);
+      }
+    } else {
+      setDragging(null);
+      setHoverCell(null);
+    }
+  }
+
+  // --- PanResponder for drag & drop, ghost under fingeren (center)
+  function makeDragResponder(idx, dims) {
+    let lastX = 0;
+    let lastY = 0;
+    const offsetX = dims ? dims.w / 2 : 0;
+    const offsetY = dims ? dims.h / 2 : 0;
+    return PanResponder.create({
+      onStartShouldSetPanResponder: () => !gameOver && !!pieces[idx],
+      onPanResponderGrant: (e, gestureState) => {
+        setDragging({ pieceIdx: idx });
+        ghostAnim.setOffset({ x: 0, y: 0 });
+        ghostAnim.setValue({
+          x: e.nativeEvent.pageX - offsetX,
+          y: e.nativeEvent.pageY - offsetY,
+        });
+      },
+      onPanResponderMove: (e, gestureState) => {
+        lastX = e.nativeEvent.pageX;
+        lastY = e.nativeEvent.pageY;
+        Animated.timing(ghostAnim, {
+          toValue: {
+            x: lastX - offsetX,
+            y: lastY - offsetY,
+          },
+          duration: 0,
+          useNativeDriver: false,
+        }).start();
+
+        // highlight på bræt
+        if (boardLayout) {
+          const relX = lastX - boardLayout.x;
+          const relY = lastY - boardLayout.y;
+          const adjX = relX - offsetX + cellSize / 2;
+          const adjY = relY - offsetY + cellSize / 2;
+          const cellR = Math.floor(adjY / cellSize);
+          const cellC = Math.floor(adjX / cellSize);
+          const piece = pieces[idx];
+          if (
+            cellR >= 0 &&
+            cellR < GRID_SIZE &&
+            cellC >= 0 &&
+            cellC < GRID_SIZE &&
+            canPlaceShape(piece.shape, cellR, cellC)
+          ) {
+            setHoverCell({ r: cellR, c: cellC, shape: piece.shape });
+          } else {
+            setHoverCell(null);
+          }
+        }
+      },
+      onPanResponderRelease: (e, gestureState) => {
+        handleDrop(idx, lastX, lastY);
+        setDragging(null);
+        setHoverCell(null);
+        ghostAnim.flattenOffset();
+      },
+      onPanResponderTerminate: () => {
+        setDragging(null);
+        setHoverCell(null);
+        ghostAnim.flattenOffset();
+      },
+    });
+  }
+
+  // Find dimensionerne for alle pieces (bruger BlockShape i tray)
+  const dragRefs = useRef([]);
+  const pieceDims = useRef([]);
+  useEffect(() => {
+    dragRefs.current = pieces.map((piece, idx) =>
+      piece && pieceDims.current[idx]
+        ? makeDragResponder(idx, pieceDims.current[idx])
+        : null
+    );
+  }, [pieces, gameOver, boardLayout, ghostDims]);
+
+  function resetGame() {
+    setScore(0);
+    setBoard(emptyBoard());
+    setPieces(randomShapeSet());
+    setGameOver(false);
+    setDragging(null);
+    setHoverCell(null);
+  }
+
+  // -------- UI START --------
+  return (
+    <View style={[styles.root, { backgroundColor: theme.background }]}>
+      <View style={{ alignItems: "center", marginTop: 22 }}>
+        <Text
+          style={{
+            fontWeight: "bold",
+            color: theme.text,
+            fontSize: 22,
+            marginBottom: 2,
+          }}
+        >
+          {gameOver ? "Spillet er slut!" : " "}
+        </Text>
+        <Text style={{ fontWeight: "bold", color: theme.text, fontSize: 19 }}>
+          Point: {score}
+        </Text>
+        <Text
+          style={{ color: theme.text + "a8", marginBottom: 6, fontSize: 15 }}
+        >
+          Highscore: {highscore}
+        </Text>
+        <TouchableOpacity
+          style={[styles.themeButton, { backgroundColor: theme.buttonColor }]}
+          onPress={() => setShowThemePopup(true)}
+        >
+          <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>
+            Vælg tema
+          </Text>
+        </TouchableOpacity>
+      </View>
+      <View
+        ref={boardRef}
+        style={[
+          styles.board,
+          {
+            width: boardSize,
+            height: boardSize,
+            backgroundColor: theme.board,
+            borderColor: theme.border,
+          },
+        ]}
+        onLayout={() => {
+          boardRef.current?.measure((fx, fy, w, h, px, py) =>
+            setBoardLayout({ x: px, y: py, w, h })
+          );
+        }}
+      >
+        {/* Grid lines */}
+        {Array(10)
+          .fill(0)
+          .map((_, i) => (
+            <View
+              key={"rowl" + i}
+              style={{
+                position: "absolute",
+                left: 0,
+                right: 0,
+                top: i * cellSize - (i === 0 ? 0 : 1),
+                height: i % 3 === 0 ? 3 : 1,
+                backgroundColor: i % 3 === 0 ? theme.border : "#e9d59b",
+                zIndex: 2,
+              }}
+            />
+          ))}
+        {Array(10)
+          .fill(0)
+          .map((_, i) => (
+            <View
+              key={"coll" + i}
+              style={{
+                position: "absolute",
+                top: 0,
+                bottom: 0,
+                left: i * cellSize - (i === 0 ? 0 : 1),
+                width: i % 3 === 0 ? 3 : 1,
+                backgroundColor: i % 3 === 0 ? theme.border : "#e9d59b",
+                zIndex: 2,
+              }}
+            />
+          ))}
+        {/* Brikker på board */}
+        {board.map((row, r) =>
+          row.map(
+            (cell, c) =>
+              cell && (
+                <BlockShape
+                  key={r + "," + c + "," + cell.color}
+                  shape={[[0, 0]]}
+                  color={cell.color}
+                  ring={cell.ring}
+                  style={{
+                    position: "absolute",
+                    left: c * cellSize + 2,
+                    top: r * cellSize + 2,
+                    zIndex: 3,
+                  }}
+                  cellSize={cellSize - 5}
+                />
+              )
+          )
+        )}
+        {/* LIVE HIGHLIGHT hvis hover cell */}
+        {hoverCell &&
+          hoverCell.shape.map(([dr, dc], idx) => {
+            const rr = hoverCell.r + dr;
+            const cc = hoverCell.c + dc;
+            if (
+              rr >= 0 &&
+              rr < GRID_SIZE &&
+              cc >= 0 &&
+              cc < GRID_SIZE
+            ) {
+              return (
+                <View
+                  key={"hl" + idx}
+                  style={{
+                    position: "absolute",
+                    left: cc * cellSize + 2,
+                    top: rr * cellSize + 2,
+                    width: cellSize - 5,
+                    height: cellSize - 5,
+                    backgroundColor: theme.cellHighlight,
+                    borderRadius: (cellSize - 5) * 0.18,
+                    opacity: 0.6,
+                    zIndex: 4,
+                  }}
+                />
+              );
+            }
+            return null;
+          })}
+        {/* GHOST PIECE */}
+        {dragging && pieces[dragging.pieceIdx] && (
+          <Animated.View
+            style={{
+              position: "absolute",
+              left: ghostAnim.x,
+              top: ghostAnim.y,
+              opacity: 0.92,
+              zIndex: 999,
+            }}
+            pointerEvents="none"
+            onLayout={e => {
+              const { width, height } = e.nativeEvent.layout;
+              setGhostDims({ w: width, h: height });
+            }}
+          >
+            <BlockShape
+              shape={pieces[dragging.pieceIdx].shape}
+              color={pieces[dragging.pieceIdx].color}
+              ring={pieces[dragging.pieceIdx].ring}
+              cellSize={cellSize - 5}
+            />
+          </Animated.View>
+        )}
+      </View>
+
+      {/* Brikker i bakken – drag start */}
+      <View style={styles.pieceTray}>
+        {pieces.map(
+          (piece, idx) =>
+            piece && (
+              <View
+                key={piece.key}
+                style={{
+                  marginHorizontal: 10,
+                  backgroundColor: "transparent",
+                  borderWidth:
+                    dragging && dragging.pieceIdx === idx ? 3 : 0,
+                  borderColor:
+                    dragging && dragging.pieceIdx === idx
+                      ? "#0e375c"
+                      : "transparent",
+                  borderRadius: 8,
+                }}
+                ref={ref => {
+                  if (ref) {
+                    ref.measure((fx, fy, w, h, px, py) => {
+                      pieceDims.current[idx] = { w, h };
+                    });
+                  }
+                }}
+                {...(dragRefs.current[idx]?.panHandlers || {})}
+              >
+                <BlockShape
+                  shape={piece.shape}
+                  color={piece.color}
+                  ring={piece.ring}
+                  cellSize={32}
+                />
+              </View>
+            )
+        )}
+      </View>
+      {/* UI knapper */}
+      <View style={styles.buttonRow}>
+        <TouchableOpacity
+          style={[styles.button, { backgroundColor: theme.buttonColor }]}
+          onPress={resetGame}
+        >
+          <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>
+            Nyt spil
+          </Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.button, { backgroundColor: theme.buttonColor }]}
+          onPress={() => setShowRewardPopup(true)}
+        >
+          <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>
+            Mine belønninger
+          </Text>
+        </TouchableOpacity>
+      </View>
+      <View style={{ alignItems: "center", marginBottom: 8 }}>
+        <TouchableOpacity
+          style={[
+            styles.privacyButton,
+            { backgroundColor: theme.buttonColor, marginBottom: 8 },
+          ]}
+          onPress={() => setShowPrivacyPopup(true)}
+        >
+          <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>
+            Privatlivspolitik
+          </Text>
+        </TouchableOpacity>
+      </View>
+      <View
+        style={[
+          styles.banner,
+          {
+            backgroundColor: theme.banner,
+            height: 40,
+            justifyContent: "center",
+            alignItems: "center",
+            marginBottom: 2,
+          },
+        ]}
+      >
+        <Text style={{ color: "#fff", fontWeight: "bold" }}>
+          Reklamebanner (eksempel)
+        </Text>
+      </View>
+
+      {/* Tema-popup */}
+      <Modal
+        transparent
+        visible={showThemePopup}
+        animationType="fade"
+        onRequestClose={() => setShowThemePopup(false)}
+      >
+        <Pressable
+          style={styles.modalOverlay}
+          onPress={() => setShowThemePopup(false)}
+        >
+          <View style={styles.modalContent}>
+            <Text style={styles.modalTitle}>Vælg tema</Text>
+            {Object.keys(themes).map((t) => (
+              <Pressable
+                key={t}
+                style={[
+                  styles.modalButton,
+                  { backgroundColor: themes[t].buttonColor },
+                ]}
+                onPress={() => {
+                  setThemeName(t);
+                  setShowThemePopup(false);
+                }}
+              >
+                <Text
+                  style={[styles.buttonLabel, { color: themes[t].buttonText }]}
+                >
+                  {themes[t].name}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        </Pressable>
+      </Modal>
+      {/* Belønnings popup */}
+      <Modal
+        transparent={true}
+        visible={showRewardPopup}
+        animationType="fade"
+        onRequestClose={() => setShowRewardPopup(false)}
+      >
+        <Pressable
+          style={styles.modalOverlay}
+          onPress={() => setShowRewardPopup(false)}
+        >
+          <View style={styles.modalContent}>
+            <Text style={styles.modalTitle}>Seneste belønninger</Text>
+            <ScrollView style={{ maxHeight: 320, minWidth: 220 }}>
+              <RewardHistory />
+            </ScrollView>
+            <Pressable
+              style={[
+                styles.modalButton,
+                { marginTop: 16, backgroundColor: theme.buttonColor },
+              ]}
+              onPress={() => setShowRewardPopup(false)}
+            >
+              <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>
+                Luk
+              </Text>
+            </Pressable>
+          </View>
+        </Pressable>
+      </Modal>
+      {/* Privatlivspolitik popup */}
+      <Modal
+        transparent={true}
+        visible={showPrivacyPopup}
+        animationType="slide"
+        onRequestClose={() => setShowPrivacyPopup(false)}
+      >
+        <Pressable
+          style={styles.modalOverlay}
+          onPress={() => setShowPrivacyPopup(false)}
+        >
+          <View style={styles.modalContent}>
+            <Text style={styles.modalTitle}>Privatlivspolitik</Text>
+            <Text style={{ marginBottom: 12, color: "#333", fontSize: 15 }}>
+              Du kan læse den fulde privatlivspolitik online:
+            </Text>
+            <TouchableOpacity
+              onPress={() =>
+                Linking.openURL(
+                  "https://docs.google.com/document/d/1Xl6zVLdHMUrHFAToE99g8ypadfAJGx6Rzl9EhFLfh5Q/edit?usp=sharing"
+                )
+              }
+              style={{
+                padding: 12,
+                backgroundColor: "#b3b3b3",
+                borderRadius: 8,
+                marginBottom: 14,
+              }}
+            >
+              <Text
+                style={{
+                  color: "#fff",
+                  fontWeight: "bold",
+                  textAlign: "center",
+                }}
+              >
+                Åbn privatlivspolitik
+              </Text>
+            </TouchableOpacity>
+            <Pressable
+              style={[
+                styles.modalButton,
+                { backgroundColor: theme.buttonColor },
+              ]}
+              onPress={() => setShowPrivacyPopup(false)}
+            >
+              <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>
+                Luk
+              </Text>
+            </Pressable>
+          </View>
+        </Pressable>
+      </Modal>
+      {/* HENVISNINGS SDK POPUP */}
+      <HenvisningsSDK
+        visible={showSdkPopup}
+        onClose={() => setShowSdkPopup(false)}
+      />
+    </View>
+  );
+}
+
+// --- Belønningshistorik-komponent ---
+function RewardHistory() {
+  const [history, setHistory] = React.useState([]);
+  React.useEffect(() => {
+    (async () => {
+      const hist = await HenvisningsSDK.getBelonningHistory?.();
+      setHistory(Array.isArray(hist) ? hist : []);
+    })();
+  }, []);
+  if (!history.length) {
+    return (
+      <Text style={{ textAlign: "center", margin: 15 }}>
+        Ingen belønninger endnu
+      </Text>
+    );
+  }
+  return history
+    .slice(-10)
+    .reverse()
+    .map((reward, i) => (
+      <Pressable
+        key={i}
+        onPress={() => reward.link && Linking.openURL(reward.link)}
+      >
+        <View
+          style={{
+            marginVertical: 6,
+            padding: 7,
+            borderBottomWidth: 1,
+            borderColor: "#e5e5e5",
+          }}
+        >
+          <Text style={{ fontWeight: "bold", fontSize: 16 }}>
+            {reward.titel || reward.title}
+          </Text>
+          {reward.beskrivelse && (
+            <Text style={{ fontSize: 14 }}>{reward.beskrivelse}</Text>
+          )}
+          <Text
+            style={{
+              fontSize: 13,
+              color: "#1976d2",
+              textDecorationLine: "underline",
+            }}
+          >
+            {reward.link}
+          </Text>
+        </View>
+      </Pressable>
+    ));
+}
+
+// --- LEGO-brik med "ring" ---
+function BlockShape({ shape, color, ring, style, cellSize = 32 }) {
+  // Find bounds for rows/cols (så brikker centreres)
+  const minR = Math.min(...shape.map(([r]) => r));
+  const minC = Math.min(...shape.map(([, c]) => c));
+  const maxR = Math.max(...shape.map(([r]) => r));
+  const maxC = Math.max(...shape.map(([, c]) => c));
+  const rows = maxR - minR + 1,
+    cols = maxC - minC + 1;
+  return (
+    <View
+      style={[
+        {
+          width: cols * cellSize,
+          height: rows * cellSize,
+          flexDirection: "row",
+          flexWrap: "wrap",
+        },
+        style,
+      ]}
+    >
+      {Array(rows * cols)
+        .fill(0)
+        .map((_, idx) => {
+          const rr = Math.floor(idx / cols),
+            cc = idx % cols;
+          const isBlock = shape.some(
+            ([r, c]) => r - minR === rr && c - minC === cc
+          );
+          return (
+            <View
+              key={idx}
+              style={{
+                width: cellSize,
+                height: cellSize,
+                backgroundColor: isBlock ? color : "transparent",
+                borderRadius: cellSize * 0.18,
+                alignItems: "center",
+                justifyContent: "center",
+                margin: 0,
+              }}
+            >
+              {isBlock && (
+                <View
+                  style={{
+                    width: cellSize * 0.53,
+                    height: cellSize * 0.53,
+                    borderRadius: cellSize * 0.265,
+                    borderWidth: 2,
+                    borderColor: ring,
+                    backgroundColor: "transparent",
+                    marginTop: cellSize * 0.09,
+                  }}
+                />
+              )}
+            </View>
+          );
+        })}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1, width: "100%" },
+  board: {
+    alignSelf: "center",
+    borderWidth: 3,
+    borderRadius: 16,
+    overflow: "hidden",
+    marginBottom: 10,
+    marginTop: 12,
+    backgroundColor: "#fff",
+  },
+  pieceTray: {
+    flexDirection: "row",
+    justifyContent: "center",
+    alignItems: "center",
+    marginVertical: 12,
+    minHeight: 65,
+  },
+  buttonRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "center",
+    marginTop: 12,
+    marginBottom: 7,
+  },
+  button: {
+    margin: 7,
+    borderRadius: 8,
+    paddingHorizontal: 22,
+    paddingVertical: 12,
+    minWidth: 110,
+    alignItems: "center",
+    elevation: 1,
+  },
+  buttonLabel: {
+    fontSize: 16,
+    fontWeight: "bold",
+    textAlign: "center",
+  },
+  privacyButton: {
+    borderRadius: 8,
+    paddingVertical: 11,
+    paddingHorizontal: 28,
+    minWidth: 150,
+    marginBottom: 5,
+    alignItems: "center",
+    elevation: 1,
+  },
+  themeButton: {
+    position: "absolute",
+    right: 15,
+    top: 0,
+    paddingVertical: 6,
+    paddingHorizontal: 16,
+    borderRadius: 10,
+    elevation: 2,
+    minWidth: 105,
+    alignSelf: "flex-end",
+  },
+  banner: { width: "100%", elevation: 6 },
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.20)",
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  modalContent: {
+    backgroundColor: "white",
+    padding: 22,
+    borderRadius: 12,
+    minWidth: "64%",
+    alignItems: "center",
+  },
+  modalTitle: { fontSize: 19, fontWeight: "bold", marginBottom: 10 },
+  modalButton: {
+    borderRadius: 7,
+    paddingVertical: 11,
+    paddingHorizontal: 25,
+    marginVertical: 7,
+    marginHorizontal: 2,
+    width: "80%",
+    alignItems: "center",
+  },
+});
