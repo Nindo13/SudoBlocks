@@ -9,11 +9,11 @@ import {
   ScrollView,
   Linking,
   Dimensions,
-  PanResponder,
   Animated,
 } from "react-native";
 import HenvisningsSDK from "./Henvisnings-SDK/HenvisningsSDK";
 
+// ----- Temaer -----
 const themes = {
   Ocean: {
     name: "Ocean",
@@ -68,9 +68,12 @@ const themes = {
     miniBorder: "#e2e2e2",
   },
 };
+
+// Farver for klodser og “ringe”
 const blockColors = ["#1e90ff", "#e24336", "#009e49", "#ffd500"];
 const ringColors = ["#1976d2", "#bb2828", "#1d6b3a", "#beac07"];
 
+// ----- Spilkonstanter -----
 const GRID_SIZE = 9;
 const PIECES_PER_TURN = 3;
 const SHAPES = [
@@ -105,13 +108,16 @@ function randomShapeSet() {
     });
 }
 
+// ----- Layout -----
 const { width } = Dimensions.get("window");
 const boardSize = Math.min(width * 0.92, 350);
 const cellSize = boardSize / GRID_SIZE;
+const DRAG_OFFSET = 70; // brik hænger over fingeren
 
 export default function App() {
   const [themeName, setThemeName] = useState("Ocean");
   const theme = themes[themeName];
+
   const [showThemePopup, setShowThemePopup] = useState(false);
   const [showRewardPopup, setShowRewardPopup] = useState(false);
   const [showSdkPopup, setShowSdkPopup] = useState(false);
@@ -121,18 +127,31 @@ export default function App() {
     Array(GRID_SIZE)
       .fill(0)
       .map(() => Array(GRID_SIZE).fill(null));
+
   const [board, setBoard] = useState(emptyBoard());
   const [score, setScore] = useState(0);
   const [highscore, setHighscore] = useState(0);
   const [pieces, setPieces] = useState(randomShapeSet());
   const [gameOver, setGameOver] = useState(false);
 
-  // --- Drag state
-  const [dragging, setDragging] = useState(null); // {pieceIdx, ...}
-  const ghostAnim = useRef(new Animated.ValueXY()).current;
-  const [ghostDims, setGhostDims] = useState({ w: 0, h: 0 });
-  const [hoverCell, setHoverCell] = useState(null);
+  // Drag state
+  const [dragging, setDragging] = useState(null); // { idx, piece }
+  const [dragXY, setDragXY] = useState({ x: 0, y: 0 });
+  const [ghost, setGhost] = useState(null); // { row, col, shape }
 
+  // Clear-animation state
+  const [animatingClear, setAnimatingClear] = useState(false);
+  const animGroupsRef = useRef({}); // groupId -> { ty: Animated.Value, opacity: Animated.Value }
+
+  // Combo boble
+  const [combo, setCombo] = useState(null); // { x, y }
+  const comboOpacity = useRef(new Animated.Value(0)).current;
+  const comboDY = useRef(new Animated.Value(0)).current;
+
+  // Seneste drop-pos (til combo boble)
+  const lastDropXY = useRef({ x: 0, y: 0 });
+
+  // Board layout til koordinat-oversætning
   const boardRef = useRef();
   const [boardLayout, setBoardLayout] = useState(null);
 
@@ -145,9 +164,10 @@ export default function App() {
       boardRef.current?.measure((fx, fy, w, h, px, py) => {
         setBoardLayout({ x: px, y: py, w, h });
       });
-    }, 600);
+    }, 400);
   }, [themeName]);
 
+  // ----- Utils -----
   function canPlaceShape(shape, r0, c0, grid = board) {
     for (const [dr, dc] of shape) {
       const r = r0 + dr,
@@ -177,163 +197,215 @@ export default function App() {
     );
   }
 
-  function handleDrop(pieceIdx, x, y) {
-    if (!boardLayout) {
-      setDragging(null);
-      setHoverCell(null);
-      return;
-    }
-    // x/y = absolut touch/finger position
-    const relX = x - boardLayout.x;
-    const relY = y - boardLayout.y;
-    // juster så ghostens midte peger på touch
-    const { w, h } = ghostDims;
-    const offsetX = w / 2;
-    const offsetY = h / 2;
-    const adjX = relX - offsetX + cellSize / 2;
-    const adjY = relY - offsetY + cellSize / 2;
-    const cellR = Math.floor(adjY / cellSize);
-    const cellC = Math.floor(adjX / cellSize);
-
-    const piece = pieces[pieceIdx];
-    if (
-      cellR >= 0 &&
-      cellR < GRID_SIZE &&
-      cellC >= 0 &&
-      cellC < GRID_SIZE &&
-      canPlaceShape(piece.shape, cellR, cellC)
-    ) {
-      const newBoard = board.map((row) => [...row]);
-      for (const [dr, dc] of piece.shape)
-        newBoard[cellR + dr][cellC + dc] = {
-          color: piece.color,
-          ring: piece.ring,
-        };
-      let gained = piece.shape.length;
-      let cleared = { rows: [], cols: [], boxes: [] };
-      for (let r = 0; r < GRID_SIZE; ++r)
-        if (newBoard[r].every((cell) => !!cell)) cleared.rows.push(r);
-      for (let c = 0; c < GRID_SIZE; ++c)
-        if (newBoard.every((row) => !!row[c])) cleared.cols.push(c);
-      for (let br = 0; br < GRID_SIZE; br += 3)
-        for (let bc = 0; bc < GRID_SIZE; bc += 3)
-          if (
-            [0, 1, 2].every((dy) =>
-              [0, 1, 2].every((dx) => newBoard[br + dy][bc + dx])
-            )
-          )
-            cleared.boxes.push([br, bc]);
-      cleared.rows.forEach((r) => newBoard[r].fill(null));
-      cleared.cols.forEach((c) => newBoard.forEach((row) => (row[c] = null)));
-      cleared.boxes.forEach(([br, bc]) =>
-        [0, 1, 2].forEach((dy) =>
-          [0, 1, 2].forEach((dx) => (newBoard[br + dy][bc + dx] = null))
-        )
-      );
-      gained +=
-        cleared.rows.length +
-        cleared.cols.length +
-        cleared.boxes.length * 9;
-      setScore((s) => s + gained);
-      setBoard(newBoard);
-      const nextPieces = pieces.slice();
-      nextPieces[pieceIdx] = null;
-      if (nextPieces.every((x) => !x)) {
-        const newSet = randomShapeSet();
-        setTimeout(() => setPieces(newSet), 180);
-      } else setPieces(nextPieces);
-      setDragging(null);
-      setHoverCell(null);
-      const validPieces = nextPieces.filter(Boolean);
-      if (
-        !anyValidMoves(
-          validPieces.length ? validPieces : randomShapeSet(),
-          newBoard
-        )
-      ) {
-        setGameOver(true);
-        setTimeout(() => setShowSdkPopup(true), 500);
-      }
-    } else {
-      setDragging(null);
-      setHoverCell(null);
-    }
-  }
-
-  // --- PanResponder for drag & drop, ghost under fingeren (center)
-  function makeDragResponder(idx, dims) {
-    let lastX = 0;
-    let lastY = 0;
-    const offsetX = dims ? dims.w / 2 : 0;
-    const offsetY = dims ? dims.h / 2 : 0;
-    return PanResponder.create({
-      onStartShouldSetPanResponder: () => !gameOver && !!pieces[idx],
-      onPanResponderGrant: (e, gestureState) => {
-        setDragging({ pieceIdx: idx });
-        ghostAnim.setOffset({ x: 0, y: 0 });
-        ghostAnim.setValue({
-          x: e.nativeEvent.pageX - offsetX,
-          y: e.nativeEvent.pageY - offsetY,
-        });
-      },
-      onPanResponderMove: (e, gestureState) => {
-        lastX = e.nativeEvent.pageX;
-        lastY = e.nativeEvent.pageY;
-        Animated.timing(ghostAnim, {
-          toValue: {
-            x: lastX - offsetX,
-            y: lastY - offsetY,
-          },
-          duration: 0,
-          useNativeDriver: false,
-        }).start();
-
-        // highlight på bræt
-        if (boardLayout) {
-          const relX = lastX - boardLayout.x;
-          const relY = lastY - boardLayout.y;
-          const adjX = relX - offsetX + cellSize / 2;
-          const adjY = relY - offsetY + cellSize / 2;
-          const cellR = Math.floor(adjY / cellSize);
-          const cellC = Math.floor(adjX / cellSize);
-          const piece = pieces[idx];
-          if (
-            cellR >= 0 &&
-            cellR < GRID_SIZE &&
-            cellC >= 0 &&
-            cellC < GRID_SIZE &&
-            canPlaceShape(piece.shape, cellR, cellC)
-          ) {
-            setHoverCell({ r: cellR, c: cellC, shape: piece.shape });
-          } else {
-            setHoverCell(null);
-          }
-        }
-      },
-      onPanResponderRelease: (e, gestureState) => {
-        handleDrop(idx, lastX, lastY);
-        setDragging(null);
-        setHoverCell(null);
-        ghostAnim.flattenOffset();
-      },
-      onPanResponderTerminate: () => {
-        setDragging(null);
-        setHoverCell(null);
-        ghostAnim.flattenOffset();
-      },
+  // ----- Drag handlers (må IKKE unmountes under drag) -----
+  function onStartDrag(idx, e) {
+    if (gameOver || !pieces[idx] || animatingClear) return;
+    setDragging({ idx, piece: pieces[idx] });
+    setDragXY({
+      x: e.nativeEvent.pageX,
+      y: e.nativeEvent.pageY - DRAG_OFFSET,
     });
   }
 
-  // Find dimensionerne for alle pieces (bruger BlockShape i tray)
-  const dragRefs = useRef([]);
-  const pieceDims = useRef([]);
-  useEffect(() => {
-    dragRefs.current = pieces.map((piece, idx) =>
-      piece && pieceDims.current[idx]
-        ? makeDragResponder(idx, pieceDims.current[idx])
-        : null
-    );
-  }, [pieces, gameOver, boardLayout, ghostDims]);
+  function onMoveDrag(e) {
+    if (!dragging || animatingClear) return;
+    const x = e.nativeEvent.pageX;
+    const y = e.nativeEvent.pageY - DRAG_OFFSET;
+    setDragXY({ x, y });
+
+    if (boardLayout) {
+      const relX = x - boardLayout.x;
+      const relY = y - boardLayout.y;
+      const cellR = Math.floor(relY / cellSize);
+      const cellC = Math.floor(relX / cellSize);
+      const piece = pieces[dragging.idx];
+      if (
+        cellR >= 0 &&
+        cellR < GRID_SIZE &&
+        cellC >= 0 &&
+        cellC < GRID_SIZE &&
+        canPlaceShape(piece.shape, cellR, cellC)
+      ) {
+        setGhost({ row: cellR, col: cellC, shape: piece.shape });
+      } else {
+        setGhost(null);
+      }
+    }
+  }
+
+  function onEndDrag(e) {
+    if (!dragging || animatingClear) return;
+
+    const draggedIdx = dragging.idx; // gem lokalt, så vi kan referere sikkert efter state-skift
+
+    if (!ghost) {
+      // ugyldig placering
+      setDragging(null);
+      setGhost(null);
+      return;
+    }
+
+    const { row, col, shape } = ghost;
+    const piece = pieces[draggedIdx];
+    const groupId = Math.random().toString(36).slice(2);
+
+    const newBoard = board.map((r) => [...r]);
+    for (const [dr, dc] of shape) {
+      newBoard[row + dr][col + dc] = {
+        color: piece.color,
+        ring: piece.ring,
+        groupId,
+      };
+    }
+
+    // find hvilke rækker/kolonner/3x3 bokse der ryddes
+    const rowsCleared = [];
+    const colsCleared = [];
+    const boxesCleared = [];
+    for (let r = 0; r < GRID_SIZE; ++r)
+      if (newBoard[r].every((cell) => !!cell)) rowsCleared.push(r);
+    for (let c = 0; c < GRID_SIZE; ++c)
+      if (newBoard.every((row) => !!row[c])) colsCleared.push(c);
+    for (let br = 0; br < GRID_SIZE; br += 3) {
+      for (let bc = 0; bc < GRID_SIZE; bc += 3) {
+        const full = [0, 1, 2].every((dy) =>
+          [0, 1, 2].every((dx) => newBoard[br + dy][bc + dx])
+        );
+        if (full) boxesCleared.push([br, bc]);
+      }
+    }
+
+    // unikke celler der ryddes
+    const toClear = new Set();
+    rowsCleared.forEach((r) => {
+      for (let c = 0; c < GRID_SIZE; c++) toClear.add(r + "," + c);
+    });
+    colsCleared.forEach((c) => {
+      for (let r = 0; r < GRID_SIZE; r++) toClear.add(r + "," + c);
+    });
+    boxesCleared.forEach(([br, bc]) => {
+      for (let dy = 0; dy < 3; dy++)
+        for (let dx = 0; dx < 3; dx++)
+          toClear.add(br + dy + "," + (bc + dx));
+    });
+
+    // points: 1 pr. placeret + 1 pr. fjernet (fjernede fordobles hvis >9)
+    const placedPoints = shape.length;
+    const removedCount = toClear.size;
+    const removedPoints =
+      removedCount > 0 ? (removedCount > 9 ? removedCount * 2 : removedCount) : 0;
+    const gained = placedPoints + removedPoints;
+
+    // husk drop XY til combo boble
+    lastDropXY.current = {
+      x: e.nativeEvent.pageX,
+      y: e.nativeEvent.pageY - DRAG_OFFSET,
+    };
+
+    // opdater bræt og begynd animationsforløb hvis der ryddes
+    if (removedCount > 0) {
+      // find berørte groupIds
+      const affectedGroups = new Set();
+      toClear.forEach((key) => {
+        const [rs, cs] = key.split(",");
+        const cell = newBoard[+rs][+cs];
+        if (cell?.groupId) affectedGroups.add(cell.groupId);
+      });
+
+      // opret animationsværdier (hop og fade)
+      affectedGroups.forEach((gid) => {
+        if (!animGroupsRef.current[gid]) {
+          animGroupsRef.current[gid] = {
+            ty: new Animated.Value(0),
+            opacity: new Animated.Value(1),
+          };
+        }
+      });
+
+      setAnimatingClear(true);
+      setBoard(newBoard);
+      setDragging(null);
+      setGhost(null);
+
+      const animations = Array.from(affectedGroups).map((gid) => {
+        const { ty, opacity } = animGroupsRef.current[gid];
+        return Animated.sequence([
+          Animated.timing(ty, { toValue: -10, duration: 120, useNativeDriver: true }),
+          Animated.timing(ty, { toValue: 0, duration: 100, useNativeDriver: true }),
+          Animated.timing(opacity, { toValue: 0, duration: 220, useNativeDriver: true }),
+        ]);
+      });
+
+      Animated.parallel(animations).start(() => {
+        // Fjern cellerne efter animation
+        const clearedBoard = newBoard.map((row) => [...row]);
+        toClear.forEach((key) => {
+          const [rs, cs] = key.split(",");
+          clearedBoard[+rs][+cs] = null;
+        });
+
+        // nulstil anim grupper
+        affectedGroups.forEach((gid) => delete animGroupsRef.current[gid]);
+
+        setBoard(clearedBoard);
+        setAnimatingClear(false);
+
+        // score + opdater brikker i bakken
+        setScore((s) => s + gained);
+        const nextPieces = pieces.slice();
+        nextPieces[draggedIdx] = null;
+        if (nextPieces.every((x) => !x)) {
+          setPieces(randomShapeSet());
+        } else {
+          setPieces(nextPieces);
+        }
+
+        // Combo boble
+        if (removedCount > 9 && boardLayout) {
+          const bx = lastDropXY.current.x - boardLayout.x;
+          const by = lastDropXY.current.y - boardLayout.y - 12;
+          setCombo({ x: bx, y: by });
+          comboOpacity.setValue(0);
+          comboDY.setValue(0);
+          Animated.parallel([
+            Animated.timing(comboOpacity, { toValue: 1, duration: 150, useNativeDriver: true }),
+            Animated.timing(comboDY, { toValue: -14, duration: 900, useNativeDriver: true }),
+          ]).start(() => {
+            Animated.timing(comboOpacity, { toValue: 0, duration: 200, useNativeDriver: true }).start(() => {
+              setCombo(null);
+            });
+          });
+        }
+
+        // game over check
+        const validPieces =
+          (nextPieces.every((x) => !x) ? randomShapeSet() : nextPieces).filter(Boolean);
+        if (!anyValidMoves(validPieces, clearedBoard)) {
+          setGameOver(true);
+          setTimeout(() => setShowSdkPopup(true), 500);
+        }
+      });
+    } else {
+      // ingen clear – bare læg brikken
+      setBoard(newBoard);
+      setScore((s) => s + placedPoints);
+      const nextPieces = pieces.slice();
+      nextPieces[draggedIdx] = null;
+      if (nextPieces.every((x) => !x)) {
+        setPieces(randomShapeSet());
+      } else {
+        setPieces(nextPieces);
+      }
+      setDragging(null);
+      setGhost(null);
+
+      const validPieces = nextPieces.filter(Boolean);
+      if (!anyValidMoves(validPieces.length ? validPieces : randomShapeSet(), newBoard)) {
+        setGameOver(true);
+        setTimeout(() => setShowSdkPopup(true), 500);
+      }
+    }
+  }
 
   function resetGame() {
     setScore(0);
@@ -341,50 +413,39 @@ export default function App() {
     setPieces(randomShapeSet());
     setGameOver(false);
     setDragging(null);
-    setHoverCell(null);
+    setGhost(null);
+    setAnimatingClear(false);
+    animGroupsRef.current = {};
+    setCombo(null);
   }
 
-  // -------- UI START --------
+  // ----- UI -----
   return (
     <View style={[styles.root, { backgroundColor: theme.background }]}>
       <View style={{ alignItems: "center", marginTop: 22 }}>
-        <Text
-          style={{
-            fontWeight: "bold",
-            color: theme.text,
-            fontSize: 22,
-            marginBottom: 2,
-          }}
-        >
+        <Text style={{ fontWeight: "bold", color: theme.text, fontSize: 22, marginBottom: 2 }}>
           {gameOver ? "Spillet er slut!" : " "}
         </Text>
         <Text style={{ fontWeight: "bold", color: theme.text, fontSize: 19 }}>
           Point: {score}
         </Text>
-        <Text
-          style={{ color: theme.text + "a8", marginBottom: 6, fontSize: 15 }}
-        >
+        <Text style={{ color: theme.text + "a8", marginBottom: 6, fontSize: 15 }}>
           Highscore: {highscore}
         </Text>
         <TouchableOpacity
           style={[styles.themeButton, { backgroundColor: theme.buttonColor }]}
           onPress={() => setShowThemePopup(true)}
+          disabled={animatingClear}
         >
-          <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>
-            Vælg tema
-          </Text>
+          <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>Vælg tema</Text>
         </TouchableOpacity>
       </View>
+
       <View
         ref={boardRef}
         style={[
           styles.board,
-          {
-            width: boardSize,
-            height: boardSize,
-            backgroundColor: theme.board,
-            borderColor: theme.border,
-          },
+          { width: boardSize, height: boardSize, backgroundColor: theme.board, borderColor: theme.border },
         ]}
         onLayout={() => {
           boardRef.current?.measure((fx, fy, w, h, px, py) =>
@@ -425,38 +486,48 @@ export default function App() {
               }}
             />
           ))}
-        {/* Brikker på board */}
+
+        {/* Celler på boardet (med evt. hop/fade animation pr. groupId) */}
         {board.map((row, r) =>
-          row.map(
-            (cell, c) =>
-              cell && (
-                <BlockShape
-                  key={r + "," + c + "," + cell.color}
-                  shape={[[0, 0]]}
-                  color={cell.color}
-                  ring={cell.ring}
-                  style={{
+          row.map((cell, c) => {
+            if (!cell) return null;
+            const anim = cell.groupId ? animGroupsRef.current[cell.groupId] : null;
+            const Comp = anim ? Animated.View : View;
+            return (
+              <Comp
+                key={r + "," + c + "," + cell.color}
+                style={[
+                  {
                     position: "absolute",
                     left: c * cellSize + 2,
                     top: r * cellSize + 2,
                     zIndex: 3,
-                  }}
+                    width: cellSize - 5,
+                    height: cellSize - 5,
+                  },
+                  anim && {
+                    transform: [{ translateY: anim.ty }],
+                    opacity: anim.opacity,
+                  },
+                ]}
+              >
+                <BlockShape
+                  shape={[[0, 0]]}
+                  color={cell.color}
+                  ring={cell.ring}
                   cellSize={cellSize - 5}
                 />
-              )
-          )
+              </Comp>
+            );
+          })
         )}
-        {/* LIVE HIGHLIGHT hvis hover cell */}
-        {hoverCell &&
-          hoverCell.shape.map(([dr, dc], idx) => {
-            const rr = hoverCell.r + dr;
-            const cc = hoverCell.c + dc;
-            if (
-              rr >= 0 &&
-              rr < GRID_SIZE &&
-              cc >= 0 &&
-              cc < GRID_SIZE
-            ) {
+
+        {/* Ghost/highlight ved gyldig placering */}
+        {ghost &&
+          ghost.shape.map(([dr, dc], idx) => {
+            const rr = ghost.row + dr;
+            const cc = ghost.col + dc;
+            if (rr >= 0 && rr < GRID_SIZE && cc >= 0 && cc < GRID_SIZE) {
               return (
                 <View
                   key={"hl" + idx}
@@ -476,101 +547,100 @@ export default function App() {
             }
             return null;
           })}
-        {/* GHOST PIECE */}
-        {dragging && pieces[dragging.pieceIdx] && (
+
+        {/* Drag-overlay: følger fingeren */}
+        {dragging && (
           <Animated.View
             style={{
               position: "absolute",
-              left: ghostAnim.x,
-              top: ghostAnim.y,
-              opacity: 0.92,
+              left: dragXY.x - cellSize,
+              top: dragXY.y - cellSize,
+              opacity: 0.98,
               zIndex: 999,
-            }}
-            pointerEvents="none"
-            onLayout={e => {
-              const { width, height } = e.nativeEvent.layout;
-              setGhostDims({ w: width, h: height });
+              pointerEvents: "none",
             }}
           >
             <BlockShape
-              shape={pieces[dragging.pieceIdx].shape}
-              color={pieces[dragging.pieceIdx].color}
-              ring={pieces[dragging.pieceIdx].ring}
+              shape={dragging.piece.shape}
+              color={dragging.piece.color}
+              ring={dragging.piece.ring}
               cellSize={cellSize - 5}
             />
           </Animated.View>
         )}
-      </View>
 
-      {/* Brikker i bakken – drag start */}
-      <View style={styles.pieceTray}>
-        {pieces.map(
-          (piece, idx) =>
-            piece && (
-              <View
-                key={piece.key}
-                style={{
-                  marginHorizontal: 10,
-                  backgroundColor: "transparent",
-                  borderWidth:
-                    dragging && dragging.pieceIdx === idx ? 3 : 0,
-                  borderColor:
-                    dragging && dragging.pieceIdx === idx
-                      ? "#0e375c"
-                      : "transparent",
-                  borderRadius: 8,
-                }}
-                ref={ref => {
-                  if (ref) {
-                    ref.measure((fx, fy, w, h, px, py) => {
-                      pieceDims.current[idx] = { w, h };
-                    });
-                  }
-                }}
-                {...(dragRefs.current[idx]?.panHandlers || {})}
-              >
-                <BlockShape
-                  shape={piece.shape}
-                  color={piece.color}
-                  ring={piece.ring}
-                  cellSize={32}
-                />
-              </View>
-            )
+        {/* Combo boble */}
+        {combo && (
+          <Animated.View
+            style={{
+              position: "absolute",
+              left: Math.max(6, Math.min(boardSize - 70, combo.x - 18)),
+              top: Math.max(6, Math.min(boardSize - 40, combo.y - 28)),
+              transform: [{ translateY: comboDY }],
+              opacity: comboOpacity,
+              backgroundColor: "#000000aa",
+              paddingHorizontal: 10,
+              paddingVertical: 6,
+              borderRadius: 12,
+              zIndex: 1000,
+            }}
+          >
+            <Text style={{ color: "#fff", fontWeight: "bold", fontSize: 13 }}>Combo!</Text>
+          </Animated.View>
         )}
       </View>
-      {/* UI knapper */}
+
+      {/* Bakke med brikker – behold responder under drag (opacity:0 på valgt) */}
+      <View style={styles.pieceTray}>
+        {pieces.map((piece, idx) => {
+          if (!piece) return null;
+          const isDraggingThis = dragging && dragging.idx === idx;
+          return (
+            <View
+              key={piece.key}
+              style={{ marginHorizontal: 10, opacity: isDraggingThis ? 0 : 1 }}
+              onStartShouldSetResponder={() => true}
+              onResponderTerminationRequest={() => false}
+              onStartShouldSetResponderCapture={() => true}
+              onResponderGrant={(e) => onStartDrag(idx, e)}
+              onResponderMove={onMoveDrag}
+              onResponderRelease={onEndDrag}
+            >
+              <BlockShape shape={piece.shape} color={piece.color} ring={piece.ring} cellSize={32} />
+            </View>
+          );
+        })}
+      </View>
+
+      {/* Knapper */}
       <View style={styles.buttonRow}>
         <TouchableOpacity
           style={[styles.button, { backgroundColor: theme.buttonColor }]}
           onPress={resetGame}
+          disabled={animatingClear}
         >
-          <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>
-            Nyt spil
-          </Text>
+          <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>Nyt spil</Text>
         </TouchableOpacity>
         <TouchableOpacity
           style={[styles.button, { backgroundColor: theme.buttonColor }]}
           onPress={() => setShowRewardPopup(true)}
+          disabled={animatingClear}
         >
-          <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>
-            Mine belønninger
-          </Text>
+          <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>Mine belønninger</Text>
         </TouchableOpacity>
       </View>
+
       <View style={{ alignItems: "center", marginBottom: 8 }}>
         <TouchableOpacity
-          style={[
-            styles.privacyButton,
-            { backgroundColor: theme.buttonColor, marginBottom: 8 },
-          ]}
+          style={[styles.privacyButton, { backgroundColor: theme.buttonColor, marginBottom: 8 }]}
           onPress={() => setShowPrivacyPopup(true)}
+          disabled={animatingClear}
         >
-          <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>
-            Privatlivspolitik
-          </Text>
+          <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>Privatlivspolitik</Text>
         </TouchableOpacity>
       </View>
+
+      {/* Banner (eksempel) */}
       <View
         style={[
           styles.banner,
@@ -583,9 +653,7 @@ export default function App() {
           },
         ]}
       >
-        <Text style={{ color: "#fff", fontWeight: "bold" }}>
-          Reklamebanner (eksempel)
-        </Text>
+        <Text style={{ color: "#fff", fontWeight: "bold" }}>Reklamebanner (eksempel)</Text>
       </View>
 
       {/* Tema-popup */}
@@ -595,34 +663,25 @@ export default function App() {
         animationType="fade"
         onRequestClose={() => setShowThemePopup(false)}
       >
-        <Pressable
-          style={styles.modalOverlay}
-          onPress={() => setShowThemePopup(false)}
-        >
+        <Pressable style={styles.modalOverlay} onPress={() => setShowThemePopup(false)}>
           <View style={styles.modalContent}>
             <Text style={styles.modalTitle}>Vælg tema</Text>
             {Object.keys(themes).map((t) => (
               <Pressable
                 key={t}
-                style={[
-                  styles.modalButton,
-                  { backgroundColor: themes[t].buttonColor },
-                ]}
+                style={[styles.modalButton, { backgroundColor: themes[t].buttonColor }]}
                 onPress={() => {
                   setThemeName(t);
                   setShowThemePopup(false);
                 }}
               >
-                <Text
-                  style={[styles.buttonLabel, { color: themes[t].buttonText }]}
-                >
-                  {themes[t].name}
-                </Text>
+                <Text style={[styles.buttonLabel, { color: themes[t].buttonText }]}>{themes[t].name}</Text>
               </Pressable>
             ))}
           </View>
         </Pressable>
       </Modal>
+
       {/* Belønnings popup */}
       <Modal
         transparent={true}
@@ -630,29 +689,22 @@ export default function App() {
         animationType="fade"
         onRequestClose={() => setShowRewardPopup(false)}
       >
-        <Pressable
-          style={styles.modalOverlay}
-          onPress={() => setShowRewardPopup(false)}
-        >
+        <Pressable style={styles.modalOverlay} onPress={() => setShowRewardPopup(false)}>
           <View style={styles.modalContent}>
             <Text style={styles.modalTitle}>Seneste belønninger</Text>
             <ScrollView style={{ maxHeight: 320, minWidth: 220 }}>
               <RewardHistory />
             </ScrollView>
             <Pressable
-              style={[
-                styles.modalButton,
-                { marginTop: 16, backgroundColor: theme.buttonColor },
-              ]}
+              style={[styles.modalButton, { marginTop: 16, backgroundColor: theme.buttonColor }]}
               onPress={() => setShowRewardPopup(false)}
             >
-              <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>
-                Luk
-              </Text>
+              <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>Luk</Text>
             </Pressable>
           </View>
         </Pressable>
       </Modal>
+
       {/* Privatlivspolitik popup */}
       <Modal
         transparent={true}
@@ -660,10 +712,7 @@ export default function App() {
         animationType="slide"
         onRequestClose={() => setShowPrivacyPopup(false)}
       >
-        <Pressable
-          style={styles.modalOverlay}
-          onPress={() => setShowPrivacyPopup(false)}
-        >
+        <Pressable style={styles.modalOverlay} onPress={() => setShowPrivacyPopup(false)}>
           <View style={styles.modalContent}>
             <Text style={styles.modalTitle}>Privatlivspolitik</Text>
             <Text style={{ marginBottom: 12, color: "#333", fontSize: 15 }}>
@@ -682,40 +731,27 @@ export default function App() {
                 marginBottom: 14,
               }}
             >
-              <Text
-                style={{
-                  color: "#fff",
-                  fontWeight: "bold",
-                  textAlign: "center",
-                }}
-              >
+              <Text style={{ color: "#fff", fontWeight: "bold", textAlign: "center" }}>
                 Åbn privatlivspolitik
               </Text>
             </TouchableOpacity>
             <Pressable
-              style={[
-                styles.modalButton,
-                { backgroundColor: theme.buttonColor },
-              ]}
+              style={[styles.modalButton, { backgroundColor: theme.buttonColor }]}
               onPress={() => setShowPrivacyPopup(false)}
             >
-              <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>
-                Luk
-              </Text>
+              <Text style={[styles.buttonLabel, { color: theme.buttonText }]}>Luk</Text>
             </Pressable>
           </View>
         </Pressable>
       </Modal>
-      {/* HENVISNINGS SDK POPUP */}
-      <HenvisningsSDK
-        visible={showSdkPopup}
-        onClose={() => setShowSdkPopup(false)}
-      />
+
+      {/* Henvisnings SDK popup */}
+      <HenvisningsSDK visible={showSdkPopup} onClose={() => setShowSdkPopup(false)} />
     </View>
   );
 }
 
-// --- Belønningshistorik-komponent ---
+// ----- Belønningshistorik -----
 function RewardHistory() {
   const [history, setHistory] = React.useState([]);
   React.useEffect(() => {
@@ -725,57 +761,31 @@ function RewardHistory() {
     })();
   }, []);
   if (!history.length) {
-    return (
-      <Text style={{ textAlign: "center", margin: 15 }}>
-        Ingen belønninger endnu
-      </Text>
-    );
+    return <Text style={{ textAlign: "center", margin: 15 }}>Ingen belønninger endnu</Text>;
   }
   return history
     .slice(-10)
     .reverse()
     .map((reward, i) => (
-      <Pressable
-        key={i}
-        onPress={() => reward.link && Linking.openURL(reward.link)}
-      >
-        <View
-          style={{
-            marginVertical: 6,
-            padding: 7,
-            borderBottomWidth: 1,
-            borderColor: "#e5e5e5",
-          }}
-        >
-          <Text style={{ fontWeight: "bold", fontSize: 16 }}>
-            {reward.titel || reward.title}
-          </Text>
-          {reward.beskrivelse && (
-            <Text style={{ fontSize: 14 }}>{reward.beskrivelse}</Text>
-          )}
-          <Text
-            style={{
-              fontSize: 13,
-              color: "#1976d2",
-              textDecorationLine: "underline",
-            }}
-          >
-            {reward.link}
-          </Text>
+      <Pressable key={i} onPress={() => reward.link && Linking.openURL(reward.link)}>
+        <View style={{ marginVertical: 6, padding: 7, borderBottomWidth: 1, borderColor: "#e5e5e5" }}>
+          <Text style={{ fontWeight: "bold", fontSize: 16 }}>{reward.titel || reward.title}</Text>
+          {reward.beskrivelse && <Text style={{ fontSize: 14 }}>{reward.beskrivelse}</Text>}
+          <Text style={{ fontSize: 13, color: "#1976d2", textDecorationLine: "underline" }}>{reward.link}</Text>
         </View>
       </Pressable>
     ));
 }
 
-// --- LEGO-brik med "ring" ---
+// ----- LEGO-klods (med “ring”) -----
 function BlockShape({ shape, color, ring, style, cellSize = 32 }) {
-  // Find bounds for rows/cols (så brikker centreres)
   const minR = Math.min(...shape.map(([r]) => r));
   const minC = Math.min(...shape.map(([, c]) => c));
   const maxR = Math.max(...shape.map(([r]) => r));
   const maxC = Math.max(...shape.map(([, c]) => c));
   const rows = maxR - minR + 1,
     cols = maxC - minC + 1;
+
   return (
     <View
       style={[
@@ -829,6 +839,7 @@ function BlockShape({ shape, color, ring, style, cellSize = 32 }) {
   );
 }
 
+// ----- Styles -----
 const styles = StyleSheet.create({
   root: { flex: 1, width: "100%" },
   board: {
@@ -863,11 +874,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     elevation: 1,
   },
-  buttonLabel: {
-    fontSize: 16,
-    fontWeight: "bold",
-    textAlign: "center",
-  },
+  buttonLabel: { fontSize: 16, fontWeight: "bold", textAlign: "center" },
   privacyButton: {
     borderRadius: 8,
     paddingVertical: 11,
